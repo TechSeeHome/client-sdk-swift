@@ -1,0 +1,1 @@
+patch type="fixed" "Resend only a frame the video processor accepted when it was captured, and process the newest frame that arrives while processing is busy instead of keeping it raw for the idle resend, so a processor that hides frames is never bypassed"

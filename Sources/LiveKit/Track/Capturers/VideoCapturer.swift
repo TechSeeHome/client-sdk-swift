@@ -46,7 +46,7 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
     public let delegates = MulticastDelegate<VideoCapturerDelegate>(label: "VideoCapturerDelegate")
     public let rendererDelegates = MulticastDelegate<VideoRenderer>(label: "VideoCapturerRendererDelegate")
 
-    private let processingQueue = DispatchQueue(label: "io.livekit.videocapturer.processing", autoreleaseFrequency: .workItem)
+    let processingQueue = DispatchQueue(label: "io.livekit.videocapturer.processing", autoreleaseFrequency: .workItem)
 
     // Constant set, no libwebrtc proxy: nothing to wait on.
     /// Array of supported pixel formats that can be used to capture a frame.
@@ -80,7 +80,11 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         weak var processor: VideoProcessor?
         var isFrameProcessingBusy: Bool = false
         var repeatsLastFrameWhileIdle = false
+        /// The last frame the processor accepted when it was captured; only such a frame is resent.
         var lastCapture: LastCapture?
+        /// The newest frame that arrived while processing was busy, kept when resending is on and processed as
+        /// soon as the current frame is done, so a static screen ends on its real last frame.
+        var pendingCapture: PendingCapture?
     }
 
     struct LastCapture {
@@ -88,6 +92,13 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         let capturer: LKRTCVideoCapturer
         let options: VideoCaptureOptions
         var isFresh = true
+    }
+
+    struct PendingCapture {
+        let frame: LKRTCVideoFrame
+        let capturer: LKRTCVideoCapturer
+        let device: AVCaptureDevice?
+        let options: VideoCaptureOptions
     }
 
     private let idleRepeatTimer = AsyncTimer(interval: 1)
@@ -206,7 +217,10 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         }
 
         idleRepeatTimer.cancel()
-        _state.mutate { $0.lastCapture = nil }
+        _state.mutate {
+            $0.lastCapture = nil
+            $0.pendingCapture = nil
+        }
 
         set(dimensions: nil)
 
@@ -316,11 +330,14 @@ extension VideoCapturer {
                           device: AVCaptureDevice?,
                           options: VideoCaptureOptions)
     {
+        // A frame is stored for the idle resend only once the processor has accepted it, never here: a resend
+        // goes through the processor again, later, and must not publish a frame it never saw or refused.
         let isBusy = _state.mutate {
+            guard $0.isFrameProcessingBusy else { return false }
             if $0.repeatsLastFrameWhileIdle {
-                $0.lastCapture = LastCapture(frame: frame, capturer: capturer, options: options)
+                $0.pendingCapture = PendingCapture(frame: frame, capturer: capturer, device: device, options: options)
             }
-            return $0.isFrameProcessingBusy
+            return true
         }
         if isBusy {
             log("Frame processing hasn't completed yet, skipping frame...", .warning)
@@ -334,16 +351,39 @@ extension VideoCapturer {
 
             // Mark as frame processing busy.
             _state.mutate { $0.isFrameProcessingBusy = true }
-            defer {
-                self._state.mutate { $0.isFrameProcessingBusy = false }
-            }
 
-            deliver(frame: frame, capturer: capturer, device: device, options: options)
+            deliverCaptured(frame: frame, capturer: capturer, device: device, options: options)
+            // Clearing busy and taking the pending frame is one step, so a frame that arrives in between is
+            // either taken here or finds the capturer idle.
+            while let pending = _state.mutate({ state -> PendingCapture? in
+                guard let pending = state.pendingCapture else {
+                    state.isFrameProcessingBusy = false
+                    return nil
+                }
+                state.pendingCapture = nil
+                return pending
+            }) {
+                deliverCaptured(frame: pending.frame, capturer: pending.capturer, device: pending.device, options: pending.options)
+            }
+        }
+    }
+
+    /// Delivers a newly captured frame and, if the processor accepted it, keeps it for the idle resend.
+    private func deliverCaptured(frame: LKRTCVideoFrame,
+                                 capturer: LKRTCVideoCapturer,
+                                 device: AVCaptureDevice?,
+                                 options: VideoCaptureOptions)
+    {
+        guard deliver(frame: frame, capturer: capturer, device: device, options: options) else { return }
+        _state.mutate {
+            if $0.repeatsLastFrameWhileIdle {
+                $0.lastCapture = LastCapture(frame: frame, capturer: capturer, options: options)
+            }
         }
     }
 
     /// Runs on `processingQueue`, so a repeated frame can never overtake or displace a new one.
-    private func repeatLastFrameIfIdle() {
+    func repeatLastFrameIfIdle() {
         processingQueue.async { [weak self] in
             guard let self else { return }
             let idle = _state.mutate { state -> LastCapture? in
@@ -359,22 +399,24 @@ extension VideoCapturer {
         }
     }
 
+    /// Returns whether the frame was sent on, that is, the processor (if any) accepted it.
+    @discardableResult
     private func deliver(frame: LKRTCVideoFrame,
                          capturer: LKRTCVideoCapturer,
                          device: AVCaptureDevice?,
-                         options: VideoCaptureOptions)
+                         options: VideoCaptureOptions) -> Bool
     {
         var rtcFrame: LKRTCVideoFrame = frame
         guard var lkFrame: VideoFrame = frame.toLKType() else {
             log("Failed to convert a RTCVideoFrame to VideoFrame.", .error)
-            return
+            return false
         }
 
         // Apply processing if we have a processor attached.
         if let processor = _state.processor {
             guard let processedFrame = processor.process(frame: lkFrame) else {
                 log("VideoProcessor didn't return a frame, skipping frame.", .warning)
-                return
+                return false
             }
             lkFrame = processedFrame
             rtcFrame = processedFrame.toRTCType()
@@ -391,5 +433,6 @@ extension VideoCapturer {
                 renderer.render?(frame: lkFrame, captureDevice: device, captureOptions: options)
             }
         }
+        return true
     }
 }
