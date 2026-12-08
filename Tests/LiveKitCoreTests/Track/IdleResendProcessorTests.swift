@@ -84,6 +84,51 @@ struct IdleResendProcessorTests {
         #expect(rig.sink.buffers.count == 2)
     }
 
+    @Test func aFrameQueuedBehindAnotherIsNotDeliveredAfterANewerOne() throws {
+        let rig = Rig()
+        let first = try makePixelBuffer()
+        let second = try makePixelBuffer()
+        let third = try makePixelBuffer()
+        let queueGate = rig.holdProcessingQueue() // both frames arrive before either is processed
+        rig.processor.blocksNextFrame = true
+        rig.captureWithoutWaiting(first)
+        rig.captureWithoutWaiting(second)
+        queueGate.signal()
+        try rig.processor.waitUntilBlocked()
+        rig.captureWithoutWaiting(third)
+        rig.processor.release.signal()
+        rig.drain()
+        rig.idleTicks(2)
+
+        #expect(rig.sink.buffers.map(ObjectIdentifier.init) == [first, third, third].map(ObjectIdentifier.init))
+    }
+
+    @Test func aFrameInFlightAtStopIsNeitherKeptNorFollowedByItsPendingFrame() async throws {
+        let rig = Rig()
+        let first = try makePixelBuffer()
+        try await rig.capturer.startCapture()
+        rig.processor.blocksNextFrame = true
+        rig.captureWithoutWaiting(first)
+        try rig.processor.waitUntilBlocked()
+        try rig.captureWithoutWaiting(makePixelBuffer()) // pending behind `first`
+        try await rig.capturer.stopCapture()
+        rig.processor.release.signal()
+        rig.drain()
+        rig.idleTicks(3)
+
+        #expect(rig.sink.buffers.map(ObjectIdentifier.init) == [ObjectIdentifier(first)])
+    }
+
+    @Test func aFrameCapturedAfterStopIsStillResent() async throws {
+        let rig = Rig()
+        let frame = try makePixelBuffer()
+        try await rig.capturer.startCapture()
+        try await rig.capturer.stopCapture()
+        rig.capture(frame) // e.g. a buffer capturer's only frame, captured before it is started again
+        rig.idleTicks(2)
+        #expect(rig.sink.buffers.map(ObjectIdentifier.init) == [frame, frame].map(ObjectIdentifier.init))
+    }
+
     @Test func withoutResendAFrameSkippedWhileBusyIsDropped() throws {
         let rig = Rig(repeatsLastFrameWhileIdle: false)
         let first = try makePixelBuffer()
@@ -125,6 +170,13 @@ private final class Rig: @unchecked Sendable {
             capturer.repeatLastFrameIfIdle()
             drain()
         }
+    }
+
+    /// Blocks `processingQueue` until the returned semaphore is signalled (or the ceiling passes).
+    func holdProcessingQueue() -> DispatchSemaphore {
+        let gate = DispatchSemaphore(value: 0)
+        capturer.processingQueue.async { _ = gate.wait(timeout: .now() + HidingProcessor.waitCeiling) }
+        return gate
     }
 
     func drain() {

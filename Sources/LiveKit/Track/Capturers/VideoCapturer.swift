@@ -85,6 +85,9 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         /// The newest frame that arrived while processing was busy, kept when resending is on and processed as
         /// soon as the current frame is done, so a static screen ends on its real last frame.
         var pendingCapture: PendingCapture?
+        /// Bumped by `stopCapture`, so a frame captured before a stop is neither kept for the resend nor, while
+        /// still pending, delivered after it.
+        var captureGeneration: UInt64 = 0
     }
 
     struct LastCapture {
@@ -99,6 +102,7 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         let capturer: LKRTCVideoCapturer
         let device: AVCaptureDevice?
         let options: VideoCaptureOptions
+        let generation: UInt64
     }
 
     private let idleRepeatTimer = AsyncTimer(interval: 1)
@@ -220,6 +224,7 @@ public class VideoCapturer: NSObject, @unchecked Sendable, Loggable, VideoCaptur
         _state.mutate {
             $0.lastCapture = nil
             $0.pendingCapture = nil
+            $0.captureGeneration &+= 1
         }
 
         set(dimensions: nil)
@@ -332,12 +337,18 @@ extension VideoCapturer {
     {
         // A frame is stored for the idle resend only once the processor has accepted it, never here: a resend
         // goes through the processor again, later, and must not publish a frame it never saw or refused.
-        let isBusy = _state.mutate {
-            guard $0.isFrameProcessingBusy else { return false }
-            if $0.repeatsLastFrameWhileIdle {
-                $0.pendingCapture = PendingCapture(frame: frame, capturer: capturer, device: device, options: options)
+        let (isBusy, generation) = _state.mutate { state -> (Bool, UInt64) in
+            guard state.isFrameProcessingBusy else {
+                // With the resend on, claim busy now rather than when the block runs, so a frame arriving before
+                // it runs becomes pending instead of queueing a second block that would deliver after a newer one.
+                if state.repeatsLastFrameWhileIdle { state.isFrameProcessingBusy = true }
+                return (false, state.captureGeneration)
             }
-            return true
+            if state.repeatsLastFrameWhileIdle {
+                state.pendingCapture = PendingCapture(frame: frame, capturer: capturer, device: device, options: options,
+                                                      generation: state.captureGeneration)
+            }
+            return (true, state.captureGeneration)
         }
         if isBusy {
             log("Frame processing hasn't completed yet, skipping frame...", .warning)
@@ -352,7 +363,7 @@ extension VideoCapturer {
             // Mark as frame processing busy.
             _state.mutate { $0.isFrameProcessingBusy = true }
 
-            deliverCaptured(frame: frame, capturer: capturer, device: device, options: options)
+            deliverCaptured(frame: frame, capturer: capturer, device: device, options: options, generation: generation)
             // Clearing busy and taking the pending frame is one step, so a frame that arrives in between is
             // either taken here or finds the capturer idle.
             while let pending = _state.mutate({ state -> PendingCapture? in
@@ -363,7 +374,9 @@ extension VideoCapturer {
                 state.pendingCapture = nil
                 return pending
             }) {
-                deliverCaptured(frame: pending.frame, capturer: pending.capturer, device: pending.device, options: pending.options)
+                guard pending.generation == _state.captureGeneration else { continue }
+                deliverCaptured(frame: pending.frame, capturer: pending.capturer, device: pending.device, options: pending.options,
+                                generation: pending.generation)
             }
         }
     }
@@ -372,11 +385,12 @@ extension VideoCapturer {
     private func deliverCaptured(frame: LKRTCVideoFrame,
                                  capturer: LKRTCVideoCapturer,
                                  device: AVCaptureDevice?,
-                                 options: VideoCaptureOptions)
+                                 options: VideoCaptureOptions,
+                                 generation: UInt64)
     {
         guard deliver(frame: frame, capturer: capturer, device: device, options: options) else { return }
         _state.mutate {
-            if $0.repeatsLastFrameWhileIdle {
+            if $0.repeatsLastFrameWhileIdle, $0.captureGeneration == generation {
                 $0.lastCapture = LastCapture(frame: frame, capturer: capturer, options: options)
             }
         }
